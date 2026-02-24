@@ -1,349 +1,488 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Callable, Optional
 
-from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.task import PipelineTask
-from pipecat.pipeline.runner import PipelineRunner
+from loguru import logger
 
-from pipecat.frames.frames import Frame, TTSSpeakFrame, InputAudioRawFrame, StartFrame, EndFrame
-from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
-
-
-
-from pipecat.transports.daily.transport import (
-    DailyTransport, 
-    DailyParams,
-    DailyOutputTransportMessageFrame
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    EndFrame,
+    SystemFrame,
+    TextFrame,
+    TranscriptionFrame,
+    UserAudioRawFrame,
+    StartFrame,
+    LLMRunFrame, 
+    LLMMessagesAppendFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.transports.daily.transport import DailyParams, DailyTransport
 
-from pipecat.services.openai.tts import OpenAITTSService # or DeepgramTTSService, CartesiaTTSService
 
-@dataclass(frozen=True)
-class DailyVoiceTransportConfig:
-    room_url: str
-    token: Optional[str] = None
-    # Daily Transcription (Deepgram) is transport-level
-    transcription_enabled: bool = True
+class SharedConversationState:
+    """
+    Shared between the Teller and Customer agents (same process).
 
-    # TTS (pick one provider)
-    openai_api_key: Optional[str] = None
-    openai_voice: str = "alloy"
+    teller_turn=True  → Bank Teller Bot may listen/respond
+    teller_turn=False → Customer Bot may listen/respond
 
-class DropInboundAudioFrames(FrameProcessor):
-    async def process_frame(self, frame: Frame, direction: FrameDirection):
-        # IMPORTANT: let base class see StartFrame so this processor becomes "started"
-        if isinstance(frame, StartFrame):
+    Starts with teller_turn=True so Teller speaks first.
+    """
+
+    def __init__(self) -> None:
+        self._teller_turn: bool = True
+
+    @property
+    def teller_turn(self) -> bool:
+        return self._teller_turn
+
+    def after_teller_spoke(self) -> None:
+        """Teller finished speaking — hand off to Customer."""
+        self._teller_turn = False
+        logger.debug("[SharedConversationState] → Customer's turn")
+
+    def after_customer_spoke(self) -> None:
+        """Customer finished speaking — hand off to Teller."""
+        self._teller_turn = True
+        logger.debug("[SharedConversationState] → Teller's turn")
+
+
+def _participant_id(frame) -> Optional[str]:
+    return (
+        getattr(frame, "participant_id", None)
+        or getattr(frame, "user_id", None)
+        or getattr(frame, "participantId", None)
+        or getattr(frame, "user", None)
+    )
+
+class OnlyOtherParticipantTranscription(FrameProcessor):
+    def __init__(self, get_other_id, is_my_turn, counters: "ConversationCounters"):
+        super().__init__()
+        self._get_other_id = get_other_id
+        self._is_my_turn = is_my_turn
+        self._counters = counters
+        self._started = False
+
+    async def process_frame(self, frame, direction):
+        # Always let SystemFrames through (Start/End/etc)
+        if isinstance(frame, SystemFrame):
             await super().process_frame(frame, direction)
-            return
-
-        # Always pass EndFrame through
-        if isinstance(frame, EndFrame):
+            if isinstance(frame, StartFrame):
+                self._started = True
             await self.push_frame(frame, direction)
             return
 
-        # Drop inbound raw audio to prevent echo
-        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, InputAudioRawFrame):
+        # Drop everything until StartFrame is observed
+        if not self._started:
+            self._counters.dropped_frames_pre_start += 1
+            return
+
+        await super().process_frame(frame, direction)
+
+        # Kickoff TextFrames always flow
+        if isinstance(frame, TextFrame):
+            await self.push_frame(frame, direction)
+            return
+
+        # Transcription: forward once we know who "other" is (don’t gate on turn)
+        if isinstance(frame, TranscriptionFrame):
+            other_id = self._get_other_id()
+            if other_id is None:
+                return
+            pid = _participant_id(frame)
+            if pid is not None and pid != other_id:
+                return
+            self._counters.transcription_frames_seen += 1
+            await self.push_frame(frame, direction)
+            return
+
+        # Raw audio: gate on turn, filter by participant
+        if isinstance(frame, UserAudioRawFrame):
+            other_id = self._get_other_id()
+            if other_id is None:
+                return
+            pid = _participant_id(frame)
+            if pid is not None and pid != other_id:
+                return
+            await self.push_frame(frame, direction)
             return
 
         await self.push_frame(frame, direction)
 
-class DailyVoiceTransport:
-    def __init__(self, *, bot_name: str, cfg: DailyVoiceTransportConfig) -> None:
-        self._bot_name = bot_name
-        self._cfg = cfg
-
-        params = DailyParams(
-            transcription_enabled=cfg.transcription_enabled,
-            audio_out_enabled=True,
-            audio_out_channels=1,
-            microphone_out_enabled=True,
-            camera_out_enabled=False,
-
-            # try one of these (only ONE will be valid in your version)
-            rtvi_enabled=False,
-            # enable_rtvi=False,
-            # use_rtvi=False,
-        )
 
 
-        self._transport = DailyTransport(
-            room_url=cfg.room_url, 
-            token=cfg.token, 
-            bot_name=bot_name, 
-            params=params,
-        )
+class TurnChangeObserver(FrameProcessor):
+    """
+    Sits at the end of the pipeline and watches for BotStoppedSpeakingFrame.
+    When detected, calls the callback to hand the turn to the other bot.
+    All frames are forwarded unchanged.
+    """
 
-        # Transport lifecycle
-        self._joined = asyncio.Event()
-        self._left = asyncio.Event()
+    def __init__(self, on_bot_stopped_speaking: Callable, on_turn_completed: Callable[[], None]):
+        super().__init__()
+        self._callback = on_bot_stopped_speaking
+        self._on_turn_completed = on_turn_completed
 
-        #transcription inbox: (speaker_name, text, is_final)
-        self._tx_inbox: asyncio.Queue[tuple[str, str, bool]] = asyncio.Queue()
-        self._inbox: asyncio.Queue[tuple[Any, str]] = asyncio.Queue()
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
 
-        self._runner: Optional[PipelineRunner] = None
+        if isinstance(frame, BotStoppedSpeakingFrame):
+            await self._callback()
+            self._on_turn_completed()
+
+
+@dataclass(frozen=True)
+class DailyVoiceTransportConfig:
+    room_url: str
+    token: str
+    bot_name: str
+
+    system_prompt: str
+    max_assistant_turns: int = 4
+    max_wallclock_seconds: int = 120
+
+    openai_api_key: str = ""
+    llm_model: str = "gpt-4o-mini"
+    tts_model: str = "gpt-4o-mini-tts"
+    tts_voice: str = "alloy"
+
+    transcription_enabled: bool = True
+    enable_counters: bool = True
+    enable_metrics: bool = True
+
+
+
+class ConversationCounters:
+    def __init__(self) -> None:
+        self.assistant_messages_appended = 0
+        self.llm_runs_queued = 0
+        self.turns_spoken = 0
+        self.dropped_frames_pre_start = 0
+        self.dropped_frames_not_my_turn = 0
+        self.transcription_frames_seen = 0
+
+
+class DailyVoiceAgent:
+    def __init__(
+        self,
+        cfg: DailyVoiceTransportConfig,
+        shared_state: SharedConversationState,
+    ) -> None:
+        self.cfg = cfg
+        self._shared = shared_state
+        self._runner = PipelineRunner()
         self._task: Optional[PipelineTask] = None
-        self._run_task: Optional[asyncio.Task] = None
-        
-        self._register_handlers()
+        self._transport: Optional[DailyTransport] = None
 
-        # TTS processor (start with OpenAI TTS for simplicity)
-        self._tts = OpenAITTSService(
-            api_key=cfg.openai_api_key, 
-            voice=cfg.openai_voice,
-        )
+        self._start_ts = 0.0
+        self._stop_reason: str = "unknown"
+        self._other_participant_id: Optional[str] = None
+        self._counters = ConversationCounters()
+        self._did_kickoff = False
 
-    def _register_handlers(self) -> None:
-        @self._transport.event_handler("on_joined")
-        def _on_joined(*args, **kwargs) -> None: 
-            self._joined.set()
+        self._done = asyncio.Event()
 
-        @self._transport.event_handler("on_left")
-        def _on_left(*args, **kwargs) -> None:
-            self._left.set()
+    @property
+    def done(self) -> asyncio.Event:
+        return self._done
 
-        @self._transport.event_handler("on_transcription_message")
-        def _on_transcription_message(*args, **kwargs) -> None:
-            """
-            Daily transport can emit transcription events when transcription_enabled = True
-            The exact payload shape may vary; normalize defensively
-            """
-            msg = kwargs.get("message") or kwargs.get("data") or (args[0] if args else None)
-            if not isinstance(msg, dict):
-                return
-            
-            # Common fields seen in Daily transcription events:     
-            text = (msg.get('text') or msg.get("transcript") or "").strip()
-            if not text:
-                return
-            
-            is_final = bool(msg.get("is_final") or msg.get("final") or msg.get("completed"))
+    def _is_my_turn(self) -> bool:
+        if self.cfg.bot_name == "Bank Teller Bot":
+            return self._shared.teller_turn
+        return not self._shared.teller_turn
 
-            print(f"[tx:event] bot={self._bot_name} msg={msg}")
-
-            #speaker identity fields vary; normalize
-            speaker_name = (
-                msg.get("participantName")
-                or msg.get("participant_name")
-                or msg.get("user_name")
-                or msg.get("speaker")
-                or msg.get("name")
-                or msg.get("participantId")
-                or msg.get("participant_id")
-                or "unknown"
-            )
-
-            self._tx_inbox.put_nowait((str(speaker_name), text, is_final))
-
-        @self._transport.event_handler("on_app_message")
-        def _on_app_message(*args, **kwargs) -> None:
-            print(f"[control:event_raw] bot={self._bot_name} args={args} kwargs={kwargs}")
-
-            msg = None
-            sender = "unknown"
-
-            # Common shapes:
-            # 1) (payload_dict, sender_id)
-            # 2) (transport_obj, payload_dict, sender_id)
-            # 3) kwargs: message/data + sender/sender_id
-            if len(args) >= 2:
-                a0, a1 = args[0], args[1]
-
-                if isinstance(a0, dict):
-                    # (payload, sender)
-                    msg = a0
-                    sender = args[1] if len(args) >= 2 else "unknown"
-
-                elif isinstance(a1, dict):
-                    # (transport, payload, sender)
-                    msg = a1
-                    sender = args[2] if len(args) >= 3 else "unknown"
-
-            if msg is None:
-                msg = kwargs.get("message") or kwargs.get("data") or kwargs.get("payload")
-
-            if sender == "unknown":
-                sender = kwargs.get("sender") or kwargs.get("sender_id") or "unknown"
-
-            if msg is None:
-                return
-
-            print(f"[control:recv] bot={self._bot_name} sender={sender} msg={msg}")
-            self._inbox.put_nowait((msg, str(sender)))
-
-
-
-    async def start(self) -> None: 
-        if self._run_task is not None:
+    async def _on_bot_stopped_speaking(self) -> None:
+        """Switch turns after this bot's TTS finishes."""
+        logger.debug(f"[{self.cfg.bot_name}] BotStoppedSpeakingFrame — switching turn")
+        if self.cfg.bot_name == "Bank Teller Bot":
+            self._shared.after_teller_spoke()
+        else:
+            self._shared.after_customer_spoke()
+    
+    async def _start_conversation(self, kickoff_user_text: str) -> None:
+        """
+        Pipecat-native kickoff:
+        1) Append a user message into the LLM context
+        2) Trigger the LLM explicitly with LLMRunFrame()
+        """
+        if not self._task:
             return
-        
-        # pipeline = Pipeline([
-        #     self._transport.input(),
-        #     DropInboundAudioFrames(),
-        #     self._tts,
-        #     self._transport.output(),
-        # ])
-        pipeline = Pipeline([
-            self._transport.input(),
-            self._tts,
-            self._transport.output(),
+
+        self._counters.llm_runs_queued += 1
+
+        await self._task.queue_frames([
+            LLMMessagesAppendFrame(
+                [{"role": "user", "content": kickoff_user_text}],
+                run_llm=False,
+            ),
+            LLMRunFrame(),
         ])
 
-        self._task = PipelineTask(pipeline, enable_rtvi=False)
-        self._runner = PipelineRunner()
-        self._run_task = asyncio.create_task(self._runner.run(self._task))
-        await self.wait_joined()
-
-        # wait up to ~2s for participant_id to become non-empty
-        for _ in range(20):
-            pid = self.participant_id()
-            if pid:
-                break
-            await asyncio.sleep(0.1)
-
-        print(f"[daily:joined] bot={self._bot_name} pid={self.participant_id()}")
+        logger.info(
+            f"[{self.cfg.bot_name}] kickoff queued via LLMMessagesAppendFrame + LLMRunFrame "
+            f"llm_runs_queued={self._counters.llm_runs_queued}"
+        )
 
 
+    async def run(self) -> dict:
+        self._start_ts = time.time()
+
+        api_key = self.cfg.openai_api_key or os.getenv("OPENAI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError("Missing OPENAI_API_KEY (env or config).")
+
+        transport = DailyTransport(
+            self.cfg.room_url,
+            self.cfg.token,
+            self.cfg.bot_name,
+            DailyParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                transcription_enabled=self.cfg.transcription_enabled,
+            ),
+        )
+        self._transport = transport
+
+        llm = OpenAILLMService(api_key=api_key, model=self.cfg.llm_model)
+        self._llm = llm
+        tts = OpenAITTSService(api_key=api_key, model=self.cfg.tts_model, voice=self.cfg.tts_voice)
+
+        context = LLMContext(
+            [{"role": "system", "content": self.cfg.system_prompt}]
+        )
+        user_agg, assistant_agg = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                vad_analyzer=SileroVADAnalyzer(),
+            ),
+        )
+
+        @user_agg.event_handler("on_context_updated")
+        async def _on_user_context_updated(_agg, _ctx, update):
+            # This handler fires when a user message is appended (from transcription/audio aggregation).
+            # We only want to run the LLM when it's "our turn" to respond.
+            if not self._task:
+                return
+
+            if not self._is_my_turn():
+                return
+
+            # Safety: don't respond until we know who we're listening to
+            if not self._other_participant_id:
+                return
+
+            self._counters.llm_runs_queued += 1
+            logger.info(
+                f"[{self.cfg.bot_name}] user_context_updated -> queue LLMRunFrame "
+                f"llm_runs_queued={self._counters.llm_runs_queued}"
+            )
+            await self._task.queue_frame(LLMRunFrame())
+
+
+        def _on_turn_completed():
+            self._counters.turns_spoken += 1
+            logger.info(f"[{self.cfg.bot_name}] turns_spoken={self._counters.turns_spoken}")
+
+            if self._counters.turns_spoken >= self.cfg.max_assistant_turns:
+                self._stop_reason = "max_turns"
+                asyncio.create_task(self.stop())
+
+        @assistant_agg.event_handler("on_context_updated")
+        async def _on_assistant_context_updated(_agg, _ctx, update):
+            self._counters.assistant_messages_appended += 1
+            logger.info(
+                f"[{self.cfg.bot_name}] assistant_messages_appended={self._counters.assistant_messages_appended}"
+            )
+
+            if self._counters.assistant_messages_appended >= self.cfg.max_assistant_turns:
+                self._stop_reason = "max_turns"
+                await self.stop()
+
+
+        tx_filter = OnlyOtherParticipantTranscription(
+            get_other_id=lambda: self._other_participant_id,
+            is_my_turn=self._is_my_turn,
+            counters=self._counters,
+        )
+
+
+        turn_observer = TurnChangeObserver(
+            on_bot_stopped_speaking=self._on_bot_stopped_speaking,
+            on_turn_completed=_on_turn_completed,
+        )
+
+        pipeline = Pipeline([
+            transport.input(),
+            tx_filter,
+            user_agg,
+            llm,
+            tts,
+            transport.output(),
+            assistant_agg,   # append what was actually spoken
+            turn_observer,
+        ])
+
+
+
+
+
+        self._task = PipelineTask(
+            pipeline,
+            enable_rtvi=False,
+            params=PipelineParams(
+                enable_metrics=self.cfg.enable_metrics,
+                enable_usage_metrics=True,
+            ),
+        )
+
+        @transport.event_handler("on_error")
+        async def _on_error(_transport, error):
+            # Transcription permission failures are non-fatal — the bots can still
+            # converse via raw audio + VAD.  Don't kill the pipeline over them.
+            if "transcription" in str(error).lower():
+                logger.warning(f"[{self.cfg.bot_name}] transcription_error (non-fatal): {error}")
+                return
+            logger.error(f"[{self.cfg.bot_name}] transport_error: {error}")
+            self._stop_reason = "transport_error"
+            await self.stop()
+
+        @transport.event_handler("on_participant_joined")
+        async def _on_participant_joined(_transport, participant):
+            pid = participant.get("id")
+            info = participant.get("info") or {}
+            pname = (
+                info.get("userName")
+                or info.get("user_name")
+                or participant.get("userName")
+                or participant.get("user_name")
+                or participant.get("name")
+                or ""
+            )
+
+            logger.info(f"[{self.cfg.bot_name}] participant_joined id={pid} name={pname}")
+
+            BOT_NAMES = {"Bank Teller Bot", "Customer Bot"}
+            if pname not in BOT_NAMES:
+                logger.info(f"[{self.cfg.bot_name}] ignoring non-bot participant id={pid} name={pname}")
+                return
+
+            if pname == self.cfg.bot_name:
+                return
+
+            did_set_other = False
+
+            if self._other_participant_id is None and pid:
+                self._other_participant_id = pid
+                did_set_other = True
+                logger.info(f"[{self.cfg.bot_name}] other_participant_id={pid} name={pname}")
+
+                if self.cfg.transcription_enabled:
+                    try:
+                        await transport.capture_participant_transcription(pid)
+                    except Exception as e:
+                        logger.warning(f"[{self.cfg.bot_name}] capture_participant_transcription failed (non-fatal): {e}")
+
+            if did_set_other:
+                self._maybe_kickoff()
+
+
+        @transport.event_handler("on_participant_left")
+        async def _on_participant_left(_transport, participant, reason):
+            pid = participant.get("id")
+            logger.info(f"[{self.cfg.bot_name}] participant_left id={pid} reason={reason}")
+            if pid and pid == self._other_participant_id:
+                self._stop_reason = "other_left"
+                await self.stop()
+
+        asyncio.create_task(self._wallclock_guard())
+
+        try:
+            await self._runner.run(self._task)
+        finally:
+            await self._leave_transport_safely()
+            self._done.set()
+
+        return self._summary()
+
+    async def _wallclock_guard(self) -> None:
+        await asyncio.sleep(self.cfg.max_wallclock_seconds)
+        if not self._done.is_set():
+            self._stop_reason = "wallclock_timeout"
+            await self.stop()
+    
+    def _maybe_kickoff(self) -> None:
+        if self._did_kickoff:
+            return
+        if not self._task:
+            return
+        if not self._other_participant_id:
+            return
+        if self.cfg.bot_name != "Bank Teller Bot":
+            return
+
+        self._did_kickoff = True
+        asyncio.create_task(self._start_conversation(
+            "Greet the customer warmly and ask how you can help them today."
+        ))
 
 
     async def stop(self) -> None:
-        if self._task is None:
+        if self._done.is_set():
             return
 
-        # cancel pipeline
-        await self._task.cancel()
-
-        # force transport leave (so Daily room cleans up)
-        leave_fn = getattr(self._transport, "leave", None)
-        if callable(leave_fn):
-            res = leave_fn()
-            if asyncio.iscoroutine(res):
-                await res
-
-        # now wait for on_left
         try:
-            await self.wait_left(timeout_s=10.0)
-        except asyncio.TimeoutError:
-            pass
-
-        if self._run_task is not None:
-            try:
-                await self._run_task
-            except asyncio.CancelledError:
-                pass
-
-        self._run_task = None
-        self._task = None
-        self._runner = None
-
-    async def wait_joined(self, timeout_s: float = 15.0) -> None:
-        try: 
-            await asyncio.wait_for(self._joined.wait(), timeout=timeout_s)
-        except asyncio.TimeoutError as e:
-            raise TimeoutError(f"{self._bot_name} did not join within {timeout_s}s") from e
-        
-    async def wait_left(self, timeout_s: float = 15.0) -> None:
-        await asyncio.wait_for(self._left.wait(), timeout=timeout_s)
-
-    def participant_id(self) -> Optional[str]:
-        attr = getattr(self._transport, "participant_id", None)
-        try:
-            pid = attr() if callable(attr) else attr
-        except Exception:
-            pid = None
-        if isinstance(pid, str) and pid.strip():
-            return pid
-        return None
-    
-    async def send_control(self, payload: dict[str, Any]) -> None:
-        print(f"[control:sent] bot={self._bot_name} pid={self.participant_id()} payload={payload}")
-
-        # If you removed RTVIProcessor (fix #1), you can send the payload raw.
-        # If you ever re-enable RTVI later, wrap it with an 'id' like below:
-        # payload = {"id": str(uuid4()), "label": "rtvi-ai", "type": "control", "data": payload}
-
-        send_fn = getattr(self._transport, "send_app_message", None)
-        if callable(send_fn):
-            res = send_fn(payload, "*")  # broadcast
-            if asyncio.iscoroutine(res):
-                await res
-            return
-
-        # Fallback: queue a transport message frame through the pipeline (if you want)
-        if self._task is not None:
-            frame = DailyOutputTransportMessageFrame(payload)
-            await self._task.queue_frame(frame)
-            return
-
-
-        raise RuntimeError("No send_app_message available, and pipeline task not started")
-
-
-    async def wait_for_control_from(self, expected_name: str, expected_turn_id: int, timeout_s: float = 8.0):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_s
-
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise TimeoutError(f"Timed out waiting for turn_done from={expected_name} turn_id={expected_turn_id}")
-
-            payload, sender = await asyncio.wait_for(self._inbox.get(), timeout=remaining)
-            print(f"[control:dequeue] bot={self._bot_name} sender={sender} payload={payload}")
-
-            # payload should be the dict you sent via send_app_message
-            if not isinstance(payload, dict):
-                continue
-
-            if payload.get("type") != "turn_done":
-                continue
-
-            if payload.get("name") != expected_name:
-                continue
-
-            if payload.get("turn_id") != expected_turn_id:
-                continue
-
-            return payload
-
-
-
-    async def speak(self, text: str) -> None:
-        if self._task is None:
-            raise RuntimeError("Transport not started; call start() before speak()")
-        try:
-            await self._task.queue_frame(TTSSpeakFrame(text))
+            if self._task:
+                await self._task.queue_frame(EndFrame())
         except Exception as e:
-            print(f"[speak:error] bot={self._bot_name} err={e!r}")
-            raise
-        print(f"[speak] {self._bot_name}: {text}")
+            logger.warning(f"[{self.cfg.bot_name}] failed to queue EndFrame: {e}")
 
+        try:
+            if self._task:
+                await self._task.cancel()
+        except Exception as e:
+            logger.warning(f"[{self.cfg.bot_name}] failed to cancel task: {e}")
 
-    async def wait_for_final_transcript_from(
-            self,
-            expected_name: str,
-            *,
-            contains: Optional[str] = None,
-            timeout_s: float = 8.0,
-    ) -> str:
-        deadline = asyncio.get_running_loop().time() + timeout_s
-        needle = (contains or "").lower().strip()
+        await self._leave_transport_safely()
+        self._done.set()
 
-        while True:
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"{self._bot_name} did not receive FINAL transcript from {expected_name} within {timeout_s}s"
-                )
-            speaker, text, is_final = await asyncio.wait_for(self._tx_inbox.get(), timeout=remaining)
-            if speaker != expected_name:
-                continue
-            if not is_final:
-                continue
+    async def _leave_transport_safely(self) -> None:
+        try:
+            if self._transport:
+                await self._transport.leave()
+        except AttributeError:
+            try:
+                await self._transport.disconnect()
+            except Exception:
+                pass
+        except Exception as e:
+            logger.warning(f"[{self.cfg.bot_name}] transport leave error: {e}")
 
-            if needle and needle not in text.lower():
-                continue
-            return text
+    def _summary(self) -> dict:
+        dur_ms = int((time.time() - self._start_ts) * 1000)
+        return {
+            "bot": self.cfg.bot_name,
+            "stop_reason": self._stop_reason,
+            "duration_ms": dur_ms,
+            "llm_runs_queued": self._counters.llm_runs_queued,
+            "assistant_messages_appended": self._counters.assistant_messages_appended,
+            "transcription_frames_seen": self._counters.transcription_frames_seen,
+            "dropped_frames_pre_start": self._counters.dropped_frames_pre_start,
+            "dropped_frames_not_my_turn": self._counters.dropped_frames_not_my_turn,
+            "other_participant_id": self._other_participant_id,
+        }

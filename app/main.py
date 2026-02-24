@@ -2,203 +2,99 @@ from __future__ import annotations
 
 import asyncio
 import os
-import time
-from dataclasses import dataclass
-from typing import Any
-
 from dotenv import load_dotenv
 from loguru import logger
 
-from app.orchestration.daily_text_transport import DailyTextTransport, DailyTextTransportConfig
+from app.orchestration.daily_voice_transport import DailyVoiceAgent, DailyVoiceTransportConfig, SharedConversationState
 
-from app.orchestration.daily_voice_transport import (
-    DailyVoiceTransport,
-    DailyVoiceTransportConfig,
-)
-print(f"[boot] OUTRIVAL_MODE={os.getenv('OUTRIVAL_MODE')}")
+from pathlib import Path
+load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env", override=True)
 
-@dataclass(frozen=True)
-class Step: 
-    speaker: str # "teller" or "customer"
-    text: str
 
-SCENARIO = [
-    Step("customer", "Hi—can you help me check my account balance?"),
-    Step("teller", "Absolutely. Can you confirm your full name and last 4 digits of your SSN?"),
-    Step("customer", "Sure. Tanner Lyon, last 4 is ****."),
-    Step("teller", "Thanks. Your current balance is $2,413.18."),
-    Step("customer", "What’s the overdraft fee if I go negative?"),
-    Step("teller", "Our overdraft fee is $35 per item, up to 3 per day. You can opt into alerts to help avoid it."),
-    Step("customer", "One more thing—what was that $19.99 charge yesterday?"),
-    Step("teller", "That looks like a subscription merchant charge. If you don’t recognize it, I can help dispute it."),
-    Step("customer", "That’s all—thanks. Goodbye!"),
-    Step("teller", "You’re welcome. Have a great day—ending the session now."),
-]
+OUTRIVAL_MODE = os.getenv("OUTRIVAL_MODE", "text")
+logger.info(f"[boot] OUTRIVAL_MODE={OUTRIVAL_MODE}")
 
-async def run_text_mvp() -> None:
-    load_dotenv()
-    logger.disable("pipecat.processors.frameworks.rtvi")
 
-    room_url = os.getenv("DAILY_ROOM_URL", "").strip().strip('"')
-    token = os.getenv("DAILY_TOKEN", "").strip().strip('"') or None
-    if not room_url: 
-        raise RuntimeError("DAILY_ROOM_URL is required in .env")
-    
-    teller = DailyTextTransport(
-        bot_name="Bank Teller Bot",
-        cfg=DailyTextTransportConfig(room_url=room_url, token=token),
-    )
-    customer = DailyTextTransport(
-        bot_name = "Customer Bot",
-        cfg=DailyTextTransportConfig(room_url=room_url, token=token),
+def _teller_prompt() -> str:
+    return (
+        "You are a bank teller in a voice call with a customer.\n"
+        "Be concise, natural, and helpful.\n"
+        "Ask 1 question at a time.\n"
+        "Do not reveal any sensitive data.\n"
+        "Keep the conversation to a handful of turns, then politely wrap up.\n"
     )
 
-    #Start/Join FIRST
-    await asyncio.gather(teller.start(), customer.start())
-    await asyncio.sleep(0.5)
-    turns_sent = 0
-    turns_acked = 0
-    exit_reason = "success"
 
-    try: 
-        t0 = time.perf_counter()
-
-        for step in SCENARIO:
-            if step.speaker == "customer":
-                await customer.send_text(step.text)
-                turns_sent += 1
-                await teller.wait_for_text_from("Customer Bot", timeout_s=5)
-                turns_acked += 1
-            else:
-                await teller.send_text(step.text)
-                turns_sent += 1
-                await customer.wait_for_text_from("Bank Teller Bot", timeout_s=5)
-                turns_acked += 1
-        # for step in SCENARIO:
-        #     if step.speaker == "customer":
-        #         await customer.speak(step.text)
-        #     else:
-        #         await teller.speak(step.text)
-
-            # give time for TTS to play before next turn
-            await asyncio.sleep(min(4.0, 0.08 * len(step.text)))
+def _customer_prompt() -> str:
+    return (
+        "You are a customer calling your bank.\n"
+        "Be concise and realistic.\n"
+        "You want to check your balance and ask about overdraft fees.\n"
+        "Answer questions briefly.\n"
+        "After a few exchanges, thank the teller and end the call.\n"
+    )
 
 
-        dur_ms = int((time.perf_counter() - t0) * 1000)
-        print(
-            "\nPhase 1 Summary\n"
-            f"- turns_sent: {turns_sent}\n"
-            f"- turns_acked: {turns_acked}\n"
-            f"- duration_ms: {dur_ms}\n"
-            f"- exit_reason: {exit_reason}\n"
-        )
-    except TimeoutError as e:
-        exit_reason = "timeout"
-        print(f"\n[ERROR] timeout: {e}\n")
-        raise
-    finally:
-        # Leave cleanly
-        await asyncio.gather(teller.stop(), customer.stop())
-
-async def run_audio_mvp() -> None:
-    load_dotenv()
-    logger.disable("pipecat.processors.frameworks.rtvi")
-
-    room_url = os.getenv("DAILY_ROOM_URL", "").strip().strip('"')
-    token = os.getenv("DAILY_TOKEN", "").strip().strip('"') or None
-    openai_api_key = os.getenv("OPENAI_API_KEY", "").strip().strip('"') or None
-
+async def run_audio() -> None:
+    room_url = os.getenv("DAILY_ROOM_URL", "")
+    token = os.getenv("DAILY_TOKEN", "")
     if not room_url:
-        raise RuntimeError("DAILY_ROOM_URL is required in .env")
-    if not openai_api_key:
-        raise RuntimeError("OPENAI_API_KEY is required for OpenAI TTS in Phase 2")
+        raise RuntimeError("Missing DAILY_ROOM_URL in env.")
+    token = os.getenv("DAILY_TOKEN", "")
 
-    teller = DailyVoiceTransport(
-        bot_name="Bank Teller Bot",
-        cfg=DailyVoiceTransportConfig(
+
+    openai_key = os.getenv("OPENAI_API_KEY", "")
+    if not openai_key:
+        raise RuntimeError("Missing OPENAI_API_KEY in env.")
+
+    shared_state = SharedConversationState()
+
+    teller = DailyVoiceAgent(
+        DailyVoiceTransportConfig(
             room_url=room_url,
             token=token,
-            openai_api_key=openai_api_key,
-            transcription_enabled=False,
+            bot_name="Bank Teller Bot",
+            system_prompt=_teller_prompt(),
+            openai_api_key=openai_key,
+            max_assistant_turns=4,
+            max_wallclock_seconds=120,
+            transcription_enabled=True,
         ),
+        shared_state=shared_state,
     )
-    customer = DailyVoiceTransport(
-        bot_name="Customer Bot",
-        cfg=DailyVoiceTransportConfig(
+
+    customer = DailyVoiceAgent(
+        DailyVoiceTransportConfig(
             room_url=room_url,
             token=token,
-            openai_api_key=openai_api_key,
-            transcription_enabled=False,
+            bot_name="Customer Bot",
+            system_prompt=_customer_prompt(),
+            openai_api_key=openai_key,
+            max_assistant_turns=4,
+            max_wallclock_seconds=120,
+            transcription_enabled=True,
         ),
+        shared_state=shared_state,
     )
 
-    def estimate_speech_s(text: str) -> float:
-        words = max(1, len(text.split()))
-        return min(6.0, (words / 2.5) + 0.6)
+    results = await asyncio.gather(teller.run(), customer.run(), return_exceptions=True)
 
-    # Start/Join FIRST  ✅ (back at run_audio_mvp level)
-    await asyncio.gather(teller.start(), customer.start())
+    logger.info("=== RUN SUMMARY ===")
+    for r in results:
+        logger.info(r)
 
-    turns_sent = 0
-    turns_acked = 0
-    exit_reason = "success"
-    turn_latency_ms: list[int] = []
 
-    try:
-        t0 = time.perf_counter()
-
-        for turn_id, step in enumerate(SCENARIO, start=1):
-            t_turn = time.perf_counter()
-
-            if step.speaker == "customer":
-                await customer.speak(step.text)
-                turns_sent += 1
-
-                # Let audio play out (since transcription is off)
-                await asyncio.sleep(estimate_speech_s(step.text))
-
-                await customer.send_control({"type": "turn_done", "name": "Customer Bot", "turn_id": turn_id})
-                await teller.wait_for_control_from("Customer Bot", turn_id, timeout_s=8)
-                turns_acked += 1
-            else:
-                await teller.speak(step.text)
-                turns_sent += 1
-
-                await asyncio.sleep(estimate_speech_s(step.text))
-
-                await teller.send_control({"type": "turn_done", "name": "Bank Teller Bot", "turn_id": turn_id})
-                await customer.wait_for_control_from("Bank Teller Bot", turn_id, timeout_s=8)
-                turns_acked += 1
-
-            turn_latency_ms.append(int((time.perf_counter() - t_turn) * 1000))
-
-        dur_ms = int((time.perf_counter() - t0) * 1000)
-        p50 = sorted(turn_latency_ms)[len(turn_latency_ms) // 2] if turn_latency_ms else -1
-        p95 = sorted(turn_latency_ms)[max(0, int(len(turn_latency_ms) * 0.95) - 1)] if turn_latency_ms else -1
-
-        print(
-            "\nPhase 2 Summary\n"
-            f"- turns_sent: {turns_sent}\n"
-            f"- turns_acked: {turns_acked}\n"
-            f"- duration_ms: {dur_ms}\n"
-            f"- turn_latency_ms_p50: {p50}\n"
-            f"- turn_latency_ms_p95: {p95}\n"
-            f"- exit_reason: {exit_reason}\n"
-        )
-
-    except TimeoutError as e:
-        exit_reason = "timeout"
-        print(f"\n[ERROR] timeout: {e}\n")
-        raise
-    finally:
-        await asyncio.gather(teller.stop(), customer.stop())
-
-def main() -> None:
-    mode = os.getenv("OUTRIVAL_MODE", "text").strip().lower()
-    if mode == "audio":
-        asyncio.run(run_audio_mvp())
+async def async_main() -> None:
+    if OUTRIVAL_MODE == "audio":
+        await run_audio()
     else:
-        asyncio.run(run_text_mvp())
+        raise RuntimeError("This snippet only covers audio mode. Keep your Phase 1 text path as-is.")
+
+
+# Your CLI entrypoint should call a SYNC function, not an async coroutine.
+def main() -> None:
+    asyncio.run(async_main())
+
 
 if __name__ == "__main__":
     main()
