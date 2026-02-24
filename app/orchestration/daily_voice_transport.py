@@ -27,11 +27,13 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
+    AssistantTurnStoppedMessage,
+    UserTurnStoppedMessage,
 )
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.tts import OpenAITTSService
-from pipecat.transports.daily.transport import DailyParams, DailyTransport
+from pipecat.transports.daily.transport import DailyParams, DailyTransport, DailyOutputTransportMessageFrame
 
 
 class SharedConversationState:
@@ -145,6 +147,7 @@ class TurnChangeObserver(FrameProcessor):
         if isinstance(frame, BotStoppedSpeakingFrame):
             await self._callback()
             self._on_turn_completed()
+            
 
 
 @dataclass(frozen=True)
@@ -195,6 +198,8 @@ class DailyVoiceAgent:
         self._other_participant_id: Optional[str] = None
         self._counters = ConversationCounters()
         self._did_kickoff = False
+        self._conversation_ended = False      # set when this bot has sent its final utterance
+        self._received_final_utterance = False # set when we receive is_final=True from other bot
 
         self._done = asyncio.Event()
 
@@ -273,46 +278,72 @@ class DailyVoiceAgent:
             ),
         )
 
-        @user_agg.event_handler("on_context_updated")
-        async def _on_user_context_updated(_agg, _ctx, update):
-            # This handler fires when a user message is appended (from transcription/audio aggregation).
-            # We only want to run the LLM when it's "our turn" to respond.
+        @transport.event_handler("on_app_message")
+        async def _on_app_message(_transport, msg, sender):
+            # Expect: {"type": "bot_utterance", "text": "..."}
+            if not isinstance(msg, dict):
+                return
+            if msg.get("type") != "bot_utterance":
+                return
+
+            # If we've already sent our final utterance, ignore incoming messages
+            if self._conversation_ended:
+                return
+
+            text = (msg.get("text") or "").strip()
+            if not text:
+                return
+
+            if msg.get("is_final"):
+                self._received_final_utterance = True
+                logger.info(f"[{self.cfg.bot_name}] received final utterance from other bot — will stop after responding")
+
             if not self._task:
                 return
 
-            if not self._is_my_turn():
-                return
-
-            # Safety: don't respond until we know who we're listening to
-            if not self._other_participant_id:
-                return
-
             self._counters.llm_runs_queued += 1
-            logger.info(
-                f"[{self.cfg.bot_name}] user_context_updated -> queue LLMRunFrame "
-                f"llm_runs_queued={self._counters.llm_runs_queued}"
-            )
-            await self._task.queue_frame(LLMRunFrame())
+            logger.info(f"[{self.cfg.bot_name}] received bot_utterance -> queue LLMRunFrame llm_runs_queued={self._counters.llm_runs_queued}")
+
+            await self._task.queue_frames([
+                LLMMessagesAppendFrame([{"role": "user", "content": text}], run_llm=False),
+                LLMRunFrame(),
+            ])
+
+        @assistant_agg.event_handler("on_assistant_turn_stopped")
+        async def _on_assistant_turn_stopped(_agg, message: AssistantTurnStoppedMessage):
+            self._counters.assistant_messages_appended += 1
+            is_final_turn = (self._counters.assistant_messages_appended >= self.cfg.max_assistant_turns)
+
+            spoken = (message.content or "").strip()
+            if spoken and self._other_participant_id:
+                try:
+                    await self._task.queue_frame(
+                        DailyOutputTransportMessageFrame(
+                            message={"type": "bot_utterance", "text": spoken, "is_final": is_final_turn},
+                            participant_id=self._other_participant_id,
+                        )
+                    )
+                    logger.info(f"[{self.cfg.bot_name}] sent bot_utterance to other len={len(spoken)} is_final={is_final_turn}")
+                except Exception as e:
+                    logger.warning(f"[{self.cfg.bot_name}] send_app_message failed: {e}")
+
+            if is_final_turn:
+                # Mark ourselves as done sending — don't respond to the other bot's goodbye
+                self._conversation_ended = True
+                logger.info(f"[{self.cfg.bot_name}] final utterance sent — waiting for other bot to finish and leave")
 
 
         def _on_turn_completed():
             self._counters.turns_spoken += 1
             logger.info(f"[{self.cfg.bot_name}] turns_spoken={self._counters.turns_spoken}")
 
-            if self._counters.turns_spoken >= self.cfg.max_assistant_turns:
-                self._stop_reason = "max_turns"
+            # Customer Bot: stop after its goodbye response to Teller's final utterance
+            # Teller: stays alive until on_participant_left fires when Customer Bot leaves
+            if self._received_final_utterance:
+                logger.info(f"[{self.cfg.bot_name}] goodbye spoken — leaving")
+                self._stop_reason = "conversation_complete"
                 asyncio.create_task(self.stop())
 
-        @assistant_agg.event_handler("on_context_updated")
-        async def _on_assistant_context_updated(_agg, _ctx, update):
-            self._counters.assistant_messages_appended += 1
-            logger.info(
-                f"[{self.cfg.bot_name}] assistant_messages_appended={self._counters.assistant_messages_appended}"
-            )
-
-            if self._counters.assistant_messages_appended >= self.cfg.max_assistant_turns:
-                self._stop_reason = "max_turns"
-                await self.stop()
 
 
         tx_filter = OnlyOtherParticipantTranscription(
@@ -327,13 +358,16 @@ class DailyVoiceAgent:
             on_turn_completed=_on_turn_completed,
         )
 
+        in_proc = transport.input()
+        out_proc = transport.output()
+
         pipeline = Pipeline([
-            transport.input(),
+            in_proc,
             tx_filter,
             user_agg,
             llm,
             tts,
-            transport.output(),
+            out_proc,
             assistant_agg,   # append what was actually spoken
             turn_observer,
         ])

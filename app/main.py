@@ -58,11 +58,14 @@ async def run_audio() -> None:
             openai_api_key=openai_key,
             max_assistant_turns=4,
             max_wallclock_seconds=120,
-            transcription_enabled=True,
+            transcription_enabled=False,
         ),
         shared_state=shared_state,
     )
-
+# 1 second to respond
+# try to use diff sst and tts if necessary
+    # cortesia
+# leave based on cue not based on time or number of turns
     customer = DailyVoiceAgent(
         DailyVoiceTransportConfig(
             room_url=room_url,
@@ -72,7 +75,7 @@ async def run_audio() -> None:
             openai_api_key=openai_key,
             max_assistant_turns=4,
             max_wallclock_seconds=120,
-            transcription_enabled=True,
+            transcription_enabled=False,
         ),
         shared_state=shared_state,
     )
