@@ -59,6 +59,7 @@ async def run_audio() -> None:
             max_assistant_turns=4,
             max_wallclock_seconds=120,
             transcription_enabled=False,
+            tts_voice="shimmer",
         ),
         shared_state=shared_state,
     )
